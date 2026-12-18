@@ -1,0 +1,110 @@
+# Tram board: the detail page behind the Live Activity (sidebar entry "Bahnen", path /tram)
+#
+#   panel_custom              sidebar entry, loads config/www/tram-board.js (the design)
+#   script.tram_board_data    stops, directions and arrival times; the page calls it
+#   rest_command              the API call, including the stops after yours
+#
+# Nothing is polled in the background: data is only fetched while the page is open.
+# Data: Transitous, https://transitous.org/sources/ (non-commercial use only)
+
+panel_custom:
+  - name: tram-board
+    url_path: tram
+    sidebar_title: Bahnen
+    sidebar_icon: mdi:tram
+    module_url: /local/tram-board.js?v=1 # raise the number after changing the file
+
+script:
+  tram_board_data:
+    alias: "Tram: data for the board"
+    icon: mdi:tram
+    mode: parallel
+    variables:
+      # Removed from the start of stop names: "Kassel Mattenberg" -> "Mattenberg"
+      city_prefix: "Kassel "
+      # Lines that are never shown. Kassel reports what look like depot runs as line 0.
+      ignore_lines: ["0"]
+      # CHANGE: sections of the page, in this order. "id" is the direction from the API.
+      directions:
+        - { id: "1", title: Richtung Westen und Süden }
+        - { id: "0", title: Richtung Norden und Osten }
+      # CHANGE: your stops. Each one gets a card per direction.
+      #
+      # stop_id:  see "Find your stops" in the README
+      # show:     departures per card
+      # via:      arrival times to show, per "line/direction". A stop the tram does not
+      #           serve, for example because of a diversion, gets a warning icon.
+      stops:
+        - name: Am Stern
+          stop_id: "de-DELFI_de:06611:200004::A"
+          show: 6
+          via:
+            "1/0": [Hauptfriedhof]
+            "3/0": [Klinikum Kassel]
+            "4/0": [Leipziger Platz]
+            "5/0": [Hauptfriedhof]
+            "7/0": [Weserspitze]
+            "8/0": [Leipziger Platz]
+            "4/1": [Friedrichsplatz, Bebelplatz]
+            "5/1": [Friedrichsplatz, Auestadion]
+            "8/1": [Friedrichsplatz, Bebelplatz]
+        - name: Forstfeldstraße
+          stop_id: "de-DELFI_de:06611:200038::A"
+          show: 3
+          via:
+            "4/1": [Am Stern, Friedrichsplatz]
+            "8/1": [Am Stern, Friedrichsplatz]
+      boards: []
+    sequence:
+      - repeat:
+          for_each: "{{ stops }}"
+          sequence:
+            - action: rest_command.transitous_departures_with_stops
+              continue_on_error: true
+              data:
+                stop_id: "{{ repeat.item.stop_id }}"
+              response_variable: api
+            - variables:
+                boards: >-
+                  {%- set ok = api is defined and api.status == 200 and api.content is mapping -%}
+                  {%- set ns = namespace(departures=[], keys=[]) -%}
+                  {%- for s in (api.content.stopTimes if ok else []) -%}
+                    {%- set key = s.displayName ~ '/' ~ s.directionId -%}
+                    {#- one more than shown, because trams leave between two refreshes -#}
+                    {%- if s.displayName not in ignore_lines
+                          and ns.keys | select('eq', key) | list | count <= repeat.item.show | default(6) -%}
+                      {%- set ns.keys = ns.keys + [key] -%}
+                      {%- set arrivals = namespace(list=[]) -%}
+                      {%- for name in (repeat.item.via | default({}, true)).get(key, []) -%}
+                        {%- set hit = s.nextStops | default([], true) | selectattr('name', 'in', [name, city_prefix ~ name])
+                              | rejectattr('cancelled', 'eq', true) | first | default(none) -%}
+                        {%- set arrivals.list = arrivals.list + [{'name': name, 'arrival': hit.arrival if hit else none}] -%}
+                      {%- endfor -%}
+                      {%- set ns.departures = ns.departures + [{
+                        'line': s.displayName,
+                        'direction': s.directionId | string,
+                        'to': s.headsign[city_prefix | length:] if s.headsign.startswith(city_prefix) else s.headsign,
+                        'color': s.routeColor | default('') | string,
+                        'departure': s.place.departure,
+                        'planned': s.place.scheduledDeparture,
+                        'live': s.realTime,
+                        'cancelled': s.cancelled | default(false) or s.tripCancelled | default(false),
+                        'via': arrivals.list
+                      }] -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                  {{ boards + [{'stop': repeat.item.name, 'show': repeat.item.show | default(6), 'ok': ok, 'departures': ns.departures}] }}
+      - variables:
+          result:
+            directions: "{{ directions }}"
+            boards: "{{ boards }}"
+      - stop: Done
+        response_variable: result
+
+rest_command:
+  transitous_departures_with_stops:
+    url: >-
+      https://api.transitous.org/api/v6/stoptimes?stopId={{ stop_id | urlencode }}&n=40&mode=TRAM&withAlerts=false&fetchStops=true
+    headers:
+      User-Agent: !secret transitous_user_agent
+    timeout: 15

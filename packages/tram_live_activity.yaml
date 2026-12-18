@@ -1,0 +1,193 @@
+# Tram departures as an iPhone Live Activity
+#
+#   automation  WHEN to show it, and WHICH stops, lines and directions
+#   script 1    tram_live_activity: start, refresh, remove
+#   script 2    tram_departures_text: one stop -> finished text
+#   rest_command                     the API call
+#
+# Data: Transitous, https://transitous.org/sources/ (non-commercial use only)
+
+automation:
+  - id: tram_live_activity_on_door_open
+    alias: "Tram: Live Activity when the door opens"
+    description: Shows the next trams on the iPhone for 5 minutes after the front door opens.
+    mode: restart # opening the door again starts the 5 minutes over
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.front_door # CHANGE: your door sensor
+        from: "off"
+        to: "on"
+    conditions: # optional, use [] to show it every time
+      - condition: state
+        entity_id: input_boolean.someone_home # CHANGE or remove
+        state: "on"
+    actions:
+      - action: script.tram_live_activity
+        data:
+          notify_action: notify.mobile_app_your_phone # CHANGE: your phone
+          duration: 300 # seconds
+          interval: 60 # seconds between refreshes
+          # CHANGE: your stops. First stop = title line, the others = the two lines below.
+          #
+          # stop_id:  see "Find your stops" in the README
+          # rows:     lines of text for this stop
+          # times:    departures shown per tram
+          # hide:     trams to leave out, by line and direction (no direction = both)
+          stops:
+            - stop_id: "de-DELFI_de:06611:200038::A" # Kassel Forstfeldstraße
+              rows: 1
+              times: 2
+              hide:
+                - { line: "4", direction: "0" }
+                - { line: "8", direction: "0" }
+            - stop_id: "de-DELFI_de:06611:200004::A" # Kassel Am Stern
+              rows: 2
+              times: 1
+              hide:
+                - { line: "3" }
+
+script:
+  tram_live_activity:
+    alias: "Tram: Live Activity anzeigen"
+    icon: mdi:tram
+    mode: restart
+    fields:
+      notify_action:
+        description: Notify action of the phone
+        required: true
+        selector: { text: }
+      stops:
+        description: "List of stops: stop_id, rows, times, hide"
+        required: true
+        selector: { object: }
+      duration:
+        description: Seconds until the Live Activity is removed
+        default: 300
+        selector: { number: { min: 60, max: 3600 } }
+      interval:
+        description: Seconds between refreshes
+        default: 60
+        selector: { number: { min: 30, max: 600 } }
+    variables:
+      tag: tram_departures
+      ends_at: "{{ now().timestamp() + duration | default(300) }}"
+    sequence:
+      - repeat:
+          while: "{{ ends_at - now().timestamp() > 1 }}"
+          sequence:
+            - variables:
+                texts: []
+            - repeat:
+                for_each: "{{ stops }}"
+                sequence:
+                  - action: script.tram_departures_text
+                    data:
+                      stop: "{{ repeat.item }}"
+                    response_variable: departures
+                  - variables:
+                      texts: "{{ texts + [departures.text] }}"
+            - action: "{{ notify_action }}"
+              continue_on_error: true # always reach the removal step below
+              data:
+                title: "{{ texts[0] }}"
+                message: "{{ texts[1:] | join('\n') }}"
+                data:
+                  tag: "{{ tag }}"
+                  live_update: true
+                  url: /tram # opens the board from tram_board.yaml; remove if you don't use it
+                  silent: true # no sound on refreshes; the first one always alerts
+                  notification_icon: mdi:tram
+                  notification_icon_color: "#FFC107"
+                  background_color: "#0B1B33"
+                  text_color: "#FFFFFF"
+            - delay:
+                seconds: "{{ [interval | default(60), [ends_at - now().timestamp(), 0] | max] | min }}"
+      - action: "{{ notify_action }}"
+        data:
+          message: clear_notification
+          data:
+            tag: "{{ tag }}"
+
+  tram_departures_text:
+    alias: "Tram: Abfahrten einer Haltestelle"
+    description: "Returns text, e.g. 1️⃣ Vellmar 4′ · ~19′ (~ = timetable only, no live data)"
+    icon: mdi:tram-side
+    mode: parallel
+    fields:
+      stop:
+        description: "stop_id, rows, times and hide (list of line / direction)"
+        required: true
+        selector: { object: }
+    variables:
+      # A longer row would wrap and push the next one out of view.
+      max_chars: 39
+      # Removed from the start of destinations: "Kassel Mattenberg" -> "Mattenberg"
+      city_prefix: "Kassel "
+      # Lines that are never shown. Kassel reports what look like depot runs as line 0.
+      ignore_lines: ["0"]
+      # Destinations without an entry are cut after 9 characters.
+      short_names:
+        Vellmar Nord: Vellmar
+        Ihringshäuser Straße: Ihring.
+        Holländische Straße: Holl. Str
+        Leipziger Straße: Leipz.Str
+        Hessischer Rundfunk: HR
+        Kaufungen-Papierfabrik: Kaufungen
+        Kaufungen-Oberkaufungen Bahnhof: Kaufungen
+        Hessisch Lichtenau Bürgerhaus: Hess. Li.
+    sequence:
+      - action: rest_command.transitous_departures
+        continue_on_error: true
+        data:
+          stop_id: "{{ stop.stop_id }}"
+        response_variable: api
+      - variables:
+          result:
+            text: >-
+              {%- set ok = api is defined and api.status == 200 and api.content is mapping -%}
+              {#- 1. collect departures, grouped by line and destination -#}
+              {%- set ns = namespace(trams=[], rows=[]) -%}
+              {%- for s in (api.content.stopTimes if ok else []) -%}
+                {%- set line = s.displayName | string -%}
+                {%- set hidden = namespace(yes=line in ignore_lines) -%}
+                {%- for h in stop.hide | default([], true) if h.line | string == line
+                      and h.direction | default(s.directionId) | string == s.directionId | string -%}
+                  {%- set hidden.yes = true -%}
+                {%- endfor -%}
+                {%- set seconds = as_timestamp(s.place.departure) - now().timestamp() -%}
+                {%- if not hidden.yes and seconds >= 0
+                      and not s.cancelled | default(false) and not s.tripCancelled | default(false) -%}
+                  {%- set place = s.headsign[city_prefix | length:] if s.headsign.startswith(city_prefix) else s.headsign -%}
+                  {%- set badge = line | regex_replace('([0-9])', '\\1\ufe0f\u20e3') -%}
+                  {%- set minutes = (seconds // 60) | int -%}
+                  {%- set ns.trams = ns.trams + [{
+                    'name': badge ~ ' ' ~ short_names.get(place, place[:9] | trim),
+                    'time': 'jetzt' if minutes == 0 else ('' if s.realTime else '~') ~ minutes ~ '′'
+                  }] -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {#- 2. put each group into the first row that still has room -#}
+              {%- for name in ns.trams | map(attribute='name') | unique -%}
+                {%- set times = ns.trams | selectattr('name', 'eq', name) | map(attribute='time') | list -%}
+                {%- set part = name ~ ' ' ~ times[:stop.times | default(1)] | join(' · ') -%}
+                {%- set fit = namespace(row=-1) -%}
+                {%- for row in ns.rows if fit.row < 0 and (row ~ '  ' ~ part) | length <= max_chars -%}
+                  {%- set fit.row = ns.rows.index(row) -%}
+                {%- endfor -%}
+                {%- if fit.row >= 0 -%}
+                  {%- set ns.rows = ns.rows[:fit.row] + [ns.rows[fit.row] ~ '  ' ~ part] + ns.rows[fit.row + 1:] -%}
+                {%- elif ns.rows | count < stop.rows | default(1) -%}
+                  {%- set ns.rows = ns.rows + [part] -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ ns.rows | join('\n') if ns.rows else 'Keine Bahnen' if ok else 'Keine Daten' }}
+      - stop: Done
+        response_variable: result
+
+rest_command:
+  transitous_departures:
+    url: >-
+      https://api.transitous.org/api/v6/stoptimes?stopId={{ stop_id | urlencode }}&n={{ count | default(40) }}&mode=TRAM&withAlerts=false
+    headers:
+      User-Agent: !secret transitous_user_agent
+    timeout: 10
